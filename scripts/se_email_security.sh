@@ -195,20 +195,27 @@ analyze_domain() {
     # ── Composite Verdict ──
     if [ "$spf_result" = "MISSING" ] && [ "$dmarc_result" = "MISSING" ]; then
         verdict="SPOOFABLE_HIGH"
-    elif [ "$dmarc_result" = "MISSING" ] && [[ "$spf_result" =~ ^(WEAK|NONE|PERMISSIVE|BROKEN)$ ]]; then
+    elif [ "$dmarc_result" = "MISSING" ] && [[ "$spf_result" =~ ^(WEAK|NONE|PERMISSIVE|BROKEN|MISSING)$ ]]; then
         verdict="SPOOFABLE_HIGH"
-    elif [ "$dmarc_result" = "MONITOR_ONLY" ] || [[ "$dmarc_result" =~ PARTIAL ]]; then
+    elif [ "$dmarc_result" = "MISSING" ]; then
         verdict="SPOOFABLE_MEDIUM"
-    elif [ "$spf_result" = "MISSING" ] && [ "$dmarc_result" = "MODERATE" ]; then
+    elif [[ "$dmarc_result" =~ ^STRICT ]]; then
+        # p=reject enforces alignment regardless of SPF state — not spoofable
+        if [ "$spf_result" = "STRICT" ] && [ "$dkim_found" -gt 0 ]; then
+            verdict="NOT_SPOOFABLE"
+        else
+            verdict="LOW"
+        fi
+    elif [ "$dmarc_result" = "MONITOR_ONLY" ] || [[ "$dmarc_result" =~ PARTIAL ]]; then
         verdict="SPOOFABLE_MEDIUM"
     elif [ "$spf_result" = "BROKEN" ]; then
         verdict="SPOOFABLE_MEDIUM"
-    elif [ "$dmarc_result" = "STRICT" ] && [ "$spf_result" = "STRICT" ] && [ "$dkim_found" -gt 0 ]; then
-        verdict="NOT_SPOOFABLE"
-    elif [ "$dmarc_result" = "STRICT" ] && [ "$spf_result" = "STRICT" ]; then
-        verdict="LOW"
-    elif [ "$dmarc_result" = "MODERATE" ] && [[ "$spf_result" =~ ^(STRICT|PERMISSIVE)$ ]]; then
-        verdict="LOW"
+    elif [[ "$dmarc_result" =~ ^MODERATE ]]; then
+        if [[ "$spf_result" =~ ^(STRICT|PERMISSIVE)$ ]]; then
+            verdict="LOW"
+        else
+            verdict="SPOOFABLE_MEDIUM"
+        fi
     else
         verdict="SPOOFABLE_MEDIUM"
     fi

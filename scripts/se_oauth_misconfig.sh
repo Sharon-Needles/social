@@ -199,7 +199,7 @@ if [ -s "$urls_input" ]; then
             fi
         fi
 
-    done < <(sort -u "$urls_input" | head -20)
+    done < <(sort -u "$urls_input" | head -50)
 fi
 
 # ── Check 5: PKCE enforcement ──

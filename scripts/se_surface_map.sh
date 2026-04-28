@@ -81,56 +81,67 @@ SE_PATHS=(
     "unsubscribe" "preferences" "consent"
 )
 
-# ── Probe endpoints per domain ──
-info "Probing ~${#SE_PATHS[@]} SE-relevant paths per domain..."
+# ── Generate all candidate URLs ──
+info "Generating candidates: ${domain_count} domain(s) × ${#SE_PATHS[@]} paths..."
+candidates_file=$(mktemp /tmp/se_surface_XXXXXX)
+trap 'rm -f "$candidates_file"' EXIT
 
 while IFS= read -r domain; do
     [ -z "$domain" ] && continue
-    info "Scanning: ${domain}"
-
-    for scheme in "https" "http"; do
-        base_url="${scheme}://${domain}"
-
-        # Check if base URL is live first
-        base_status=$(curl -sk -o /dev/null -w "%{http_code}" --connect-timeout 5 --max-time 8 "${HUNT_UA_CURL[@]}" "$base_url" 2>/dev/null || echo "000")
-        [ "$base_status" = "000" ] && continue
-
-        for path in "${SE_PATHS[@]}"; do
-            test_url="${base_url}/${path}"
-            response=$(curl -sk -o /dev/null -w "%{http_code}|%{size_download}|%{redirect_url}" --connect-timeout 5 --max-time 8 "${HUNT_UA_CURL[@]}" "$test_url" 2>/dev/null || echo "000|0|")
-            status=$(echo "$response" | cut -d'|' -f1)
-            size=$(echo "$response" | cut -d'|' -f2)
-            redirect=$(echo "$response" | cut -d'|' -f3)
-
-            # Alive endpoints (200, 301, 302, 401, 403)
-            if [[ "$status" =~ ^(200|301|302|303|307|401|403)$ ]]; then
-                echo "$test_url" >> "$surface_file"
-
-                # Classify as sensitive (forms that change state)
-                case "$path" in
-                    login|signin|sign-in|sign_in|register|signup|sign-up|sign_up|forgot-password|forgot_password|reset-password|reset_password|password/reset|account/recover|account/recovery|account/settings|account/security|settings|settings/security|settings/password|2fa|mfa|two-factor|admin|admin/login|unsubscribe|consent)
-                        echo "$test_url" >> "$sensitive_file"
-                        ;;
-                esac
-
-                # Classify as OAuth/SSO
-                case "$path" in
-                    oauth|oauth/authorize|oauth2/authorize|oauth/callback|auth/callback|login/callback|connect/authorize|sso|sso/login|saml/login|saml2/login|cas/login|.well-known/openid-configuration|.well-known/oauth-authorization-server|api/oauth)
-                        echo "$test_url" >> "$oauth_file"
-                        ;;
-                esac
-
-                # If redirect points to OAuth provider, capture that too
-                if [ -n "$redirect" ] && echo "$redirect" | grep -qiP '(oauth|authorize|openid|saml|sso)'; then
-                    echo "$redirect" >> "$oauth_file"
-                fi
-            fi
-        done
-
-        # Only probe one working scheme per domain
-        [ "$base_status" != "000" ] && break
+    for path in "${SE_PATHS[@]}"; do
+        echo "https://${domain}/${path}"
     done
-done < "$domains_list"
+done < "$domains_list" > "$candidates_file"
+
+total_candidates=$(wc -l < "$candidates_file" | tr -d ' ')
+log "Probing ${total_candidates} candidates (threads: ${THREADS})..."
+
+# ── Probe in parallel ──
+# httpx-pd fast path (preferred)
+if check_tool "httpx-pd" 2>/dev/null; then
+    httpx-pd -l "$candidates_file" -silent -status-code \
+        -mc 200,301,302,303,307,401,403 \
+        -threads "$THREADS" "${HUNT_UA_ARGS[@]}" 2>/dev/null \
+        | awk '{print $1}' >> "$surface_file" || true
+else
+    # Fallback: curl with xargs parallelism
+    probe_url() {
+        local url="$1"
+        local status
+        status=$(curl -sk -o /dev/null -w "%{http_code}" \
+            --connect-timeout 5 --max-time 8 "$url" 2>/dev/null || echo "000")
+        [[ "$status" =~ ^(200|301|302|303|307|401|403)$ ]] && echo "$url"
+    }
+    export -f probe_url
+    # shellcheck disable=SC2016
+    xargs -P "$THREADS" -I{} bash -c 'probe_url "$@"' _ {} \
+        < "$candidates_file" >> "$surface_file" 2>/dev/null || true
+fi
+
+# ── Classify discovered URLs ──
+if [ -s "$surface_file" ]; then
+    sort -u -o "$surface_file" "$surface_file"
+    while IFS= read -r test_url; do
+        path=$(echo "$test_url" | sed 's|https\?://[^/]*/||')
+        case "$path" in
+            login|signin|sign-in|sign_in|register|signup|sign-up|sign_up|\
+            forgot-password|forgot_password|reset-password|reset_password|\
+            password/reset|account/recover|account/recovery|account/settings|\
+            account/security|settings|settings/security|settings/password|\
+            2fa|mfa|two-factor|admin|admin/login|unsubscribe|consent)
+                echo "$test_url" >> "$sensitive_file"
+                ;;
+        esac
+        case "$path" in
+            oauth|oauth/authorize|oauth2/authorize|oauth/callback|auth/callback|\
+            login/callback|connect/authorize|sso|sso/login|saml/login|saml2/login|\
+            cas/login|.well-known/openid-configuration|\
+            .well-known/oauth-authorization-server|api/oauth)
+                echo "$test_url" >> "$oauth_file"
+                ;;
+        esac
+    done < "$surface_file"
+fi
 
 # ── Extract OAuth parameters from discovered pages ──
 info "Extracting OAuth parameters from login/auth pages..."
@@ -151,7 +162,7 @@ if [ -s "$oauth_file" ]; then
         echo "$page_content" | grep -oP 'scope[=:]["'"'"']?\K[^"'"'"'&\s]+' | while read -r scope; do
             echo "SCOPE: ${scope} (from ${url})" >> "$oauth_params_file"
         done
-    done < <(head -20 "$oauth_file")
+    done < <(head -50 "$oauth_file")
     param_count=$(count_lines "$oauth_params_file")
     if [ "$param_count" -gt 0 ]; then
         log "Extracted ${param_count} OAuth parameters"

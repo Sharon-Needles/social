@@ -188,6 +188,43 @@ while IFS= read -r url; do
     [ $((checked % 10)) -eq 0 ] && info "Checked ${checked}/${total} URLs (${vulnerable} vulnerable)..."
 done < "$urls_input"
 
+# ── Password Reset Host Header Injection ──
+info "Testing password reset endpoints for host header injection..."
+reset_tested=0
+while IFS= read -r url; do
+    [ -z "$url" ] && continue
+    echo "$url" | grep -qiP '(reset|forgot|recover)' || continue
+    ((reset_tested++)) || true
+
+    echo "── host header injection: ${url} ──" >> "$detail_file"
+
+    # Test X-Forwarded-Host and X-Host (most commonly trusted by apps)
+    for inject_header in "X-Forwarded-Host" "X-Host"; do
+        response=$(curl -sk --max-time 10 "${HUNT_UA_CURL[@]}" \
+            -H "${inject_header}: attacker.evil-redir.com" "$url" 2>/dev/null || true)
+        if echo "$response" | grep -qi "attacker.evil-redir.com"; then
+            echo "[P2:CSRF:HOST_HEADER_INJECTION] ${url} | ${inject_header}: attacker.evil-redir.com reflected in response — password reset link may be poisoned" >> "$findings_file"
+            echo "HOST_HEADER_INJECTION (${inject_header}): reflected" >> "$detail_file"
+            ((vulnerable++)) || true
+            break
+        fi
+    done
+
+    # Test Host header override — app reads Host to build reset link
+    response=$(curl -sk --max-time 10 -H "Host: attacker.evil-redir.com" "$url" 2>/dev/null || true)
+    if echo "$response" | grep -qi "attacker.evil-redir.com"; then
+        echo "[P1:CSRF:HOST_OVERRIDE] ${url} | Host: attacker.evil-redir.com reflected — password reset email will contain attacker-controlled domain" >> "$findings_file"
+        echo "HOST_OVERRIDE: reflected" >> "$detail_file"
+        ((vulnerable++)) || true
+    fi
+
+    echo "" >> "$detail_file"
+done < "$urls_input"
+
+if [ "$reset_tested" -gt 0 ]; then
+    log "Host header injection tested on ${reset_tested} reset endpoint(s)"
+fi
+
 # ── Summary ──
 sort -u -o "$findings_file" "$findings_file"
 finding_count=$(count_lines "$findings_file")
